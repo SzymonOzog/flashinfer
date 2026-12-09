@@ -356,7 +356,23 @@ def test_token_counts_and_masked_routes(m):
         SwiGLU(),
         factor=1.0,
     )
-    torch.testing.assert_close(layer(act, pack), expected, rtol=0.05, atol=0.002)
+    out = torch.full_like(expected, float("nan"))
+    assert layer(replace(act, output=out), pack) is out
+    torch.testing.assert_close(out, expected, rtol=0.05, atol=0.002)
+
+
+def test_output_sharing_input_storage():
+    layer, act, pack, expected, _ = _case(
+        ColonelsTactic(variant="bf16_gemv", block_n=128, warp_n=4, z_split=4)
+    )
+    x = act.hidden_states_q
+    storage = x.new_empty(x.numel() + 8)
+    x = storage[8:].view_as(x).copy_(x)
+    overlapping = storage[:-8].view_as(x)
+    result = layer(replace(act, hidden_states_q=x, output=overlapping), pack)
+    assert result.data_ptr() != overlapping.data_ptr()
+    torch.testing.assert_close(x, act.hidden_states_q, rtol=0, atol=0)
+    torch.testing.assert_close(result, expected, rtol=0.05, atol=0.002)
 
 
 def test_arbitrary_expert_map_and_multiple_packs():
@@ -406,9 +422,11 @@ def test_fp8_block(persistent):
     )
     pack = MoEWeightPack()
     pack.prepare_for("colonels_fp8_block", weights)
+    out = torch.full_like(act.hidden_states_q, float("nan"))
     actual = MoELayer(config)(
-        MoEActivationPack(x, scale, act.topk_ids, act.topk_weights), pack
+        MoEActivationPack(x, scale, act.topk_ids, act.topk_weights, output=out), pack
     )
+    assert actual is out
     expected = _reference(
         act.hidden_states_q,
         *source,
@@ -433,10 +451,19 @@ def test_fp8_preparation():
     from_fp8 = ColonelsFp8BlockConfig.prepare_weights(
         q1, q2, w1_scale=s1, w2_scale=s2, **kwargs
     )
+    gate_first = ColonelsFp8BlockConfig.prepare_weights(
+        q1.roll(q1.shape[1] // 2, dims=1),
+        q2,
+        w1_scale=s1.roll(s1.shape[1] // 2, dims=1),
+        w2_scale=s2,
+        gate_first=True,
+        **kwargs,
+    )
     for name in ("w1", "w2", "w1_scale", "w2_scale"):
-        torch.testing.assert_close(
-            from_bf16[name].float(), from_fp8[name].float(), rtol=0, atol=0
-        )
+        for result in (from_fp8, gate_first):
+            assert torch.equal(
+                from_bf16[name].view(torch.uint8), result[name].view(torch.uint8)
+            )
     x = torch.randn(7, 256, dtype=torch.bfloat16)
     q, scale = ColonelsFp8BlockConfig.prepare_activations(x)
     torch.testing.assert_close(
@@ -465,7 +492,7 @@ def test_direct_launch_buffers():
     layer(act, pack)
     runner = layer.runners[0]
     ids, weights = runner._routes(act.topk_ids, act.topk_weights, runner._empty)
-    routing = runner._workspace(*act.hidden_states_q.shape).sort(ids, weights, 5, 64)
+    routing = runner.runtime.sort_routes(ids, weights, 5, 64)
     view = pack.get_view("colonels_bf16")
     output = torch.empty_like(act.hidden_states_q)
     assert launch(
@@ -579,7 +606,7 @@ def test_hopper_completion_flags():
     layer, act, pack, reference, _ = _case(tactic)
     layer(act, pack)
     runner = layer.runners[0]
-    routing = runner._workspace(*act.hidden_states_q.shape).sort(
+    routing = runner.runtime.sort_routes(
         act.topk_ids, act.topk_weights, 5, tactic.block_m
     )
     view = pack.get_view("colonels_bf16")
@@ -624,6 +651,50 @@ def test_non_power_of_two_sort_padding(block_m):
         assert (ids.flatten()[live] == expert).all()
         seen.extend(live.tolist())
     assert sorted(seen) == [0, 1, 2, 4, 5, 6, 7]
+
+
+def test_routing_storage_lifetime_and_replay():
+    tactic = (
+        ColonelsTactic()
+        if _arch() == 103
+        else ColonelsTactic(variant="bf16", warp_n=8, stages=2)
+    )
+    layer, act, pack, _, source = _case(tactic, m=129)
+    short = MoEActivationPack(
+        act.hidden_states_q[:9], None, act.topk_ids[:9], act.topk_weights[:9]
+    )
+    layer(short, pack)
+    layer(act, pack)
+
+    # A second layer must not retain sort storage after eager calls.
+    second = MoELayer(layer.config)
+    before = torch.cuda.memory_allocated()
+    for inputs in (short, act):
+        second(inputs, pack)
+    assert torch.cuda.memory_allocated() == before
+
+    captures = []
+    for inputs in (short, act):
+        dest = torch.empty_like(inputs.hidden_states_q)
+        inputs = replace(inputs, output=dest)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output = second(inputs, pack)
+        assert output is dest
+        captures.append((graph, inputs, output))
+
+    for shift in (1, 3):
+        act.topk_ids.add_(shift).remainder_(layer.config.routing.num_experts)
+        for graph, inputs, output in reversed(captures):
+            graph.replay()
+            expected = _reference(
+                inputs.hidden_states_q,
+                *source,
+                inputs.topk_ids,
+                inputs.topk_weights,
+                SwiGLU(),
+            )
+            torch.testing.assert_close(output, expected, rtol=0.05, atol=0.002)
 
 
 def test_explicit_gemv_larger_batch():

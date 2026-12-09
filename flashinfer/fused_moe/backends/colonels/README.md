@@ -94,10 +94,11 @@ stores, preferred cluster fallback, weight eviction, producer/epilogue warps,
 and GEMV z-splits. Geometry and launch-resource checks filter candidates before
 timing; GEMV is searched automatically for at most 16 tokens. Explicitly supplied
 GEMV tactics can still run at larger token counts.
-Warm each token count and tactic before graph capture. The runner retains routing
-buffers by token capacity and hidden size. Only GMEM launches request scratch.
-Its lifetime is one launch, so PyTorch can reuse the storage across sequential
-layers on a stream. During capture, the graph pool manages that storage. Order
+Warm each token count and tactic before graph capture. Tiled tactics allocate
+routing buffers for the current batch and tile size. GEMV consumes the expert IDs
+directly. Only GMEM launches request activation scratch. These temporaries live
+for one launch, so PyTorch can reuse storage across sequential layers on a stream.
+During capture, the graph pool manages that storage. Order
 calls and graph replays that share a layer across streams, or use separate layers
 for concurrent execution. Keep the layer and its captured tensors alive through
 replay. Activation and routing values can change between replays. Each unified-API

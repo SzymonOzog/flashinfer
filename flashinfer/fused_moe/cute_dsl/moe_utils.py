@@ -746,9 +746,9 @@ def moe_sort(
     Note: This function does NOT physically reorder data - use moe_permute() for that.
 
     CUDA Graph Compatibility:
-        For CUDA graph capture, pre-allocate output buffers BEFORE capture using
-        allocate_moe_sort_buffers() and pass them via the out_* parameters. This
-        ensures the same memory addresses are used during capture and replay.
+        Outputs allocated during capture use the PyTorch graph pool. To supply
+        caller-owned storage across calls, use allocate_moe_sort_buffers()
+        before capture and pass the buffers via the out_* parameters.
 
         Example:
             >>> buffers = allocate_moe_sort_buffers(num_tokens, num_experts, top_k, ...)
@@ -774,6 +774,7 @@ def moe_sort(
         out_tile_idx_to_expert_idx: Pre-allocated buffer for tile_idx_to_expert_idx.
         out_tile_idx_to_mn_limit: Pre-allocated buffer for tile_idx_to_mn_limit.
         out_expanded_idx_to_permuted_idx: Pre-allocated buffer for expanded_idx_to_permuted_idx.
+            Pass an empty tensor to skip producing the inverse map.
         out_permuted_idx_to_expanded_idx: Pre-allocated buffer for permuted_idx_to_expanded_idx.
         out_total_num_padded_tokens: Pre-allocated buffer for total_num_padded_tokens.
         out_num_non_exiting_tiles: Pre-allocated buffer for num_non_exiting_tiles.
@@ -850,7 +851,6 @@ def moe_sort(
     token_final_scales = token_final_scales.contiguous()
 
     # Use pre-allocated buffers if provided, otherwise allocate new ones
-    # Pre-allocation is required for CUDA graph compatibility
     #
     # Entries outside the active prefix are intentionally uninitialized.
     # Routing writes [0, num_non_exiting_tiles), and both GEMMs consume exactly
@@ -936,7 +936,9 @@ def moe_sort(
         # Outputs
         tile_idx_to_expert_idx.data_ptr(),
         tile_idx_to_mn_limit.data_ptr(),
-        expanded_idx_to_permuted_idx.data_ptr(),
+        expanded_idx_to_permuted_idx.data_ptr()
+        if expanded_idx_to_permuted_idx.numel()
+        else 0,
         permuted_idx_to_expanded_idx.data_ptr(),
         total_num_padded_tokens_tensor.data_ptr(),
         num_non_exiting_tiles.data_ptr(),

@@ -6,21 +6,13 @@ from ...api import SwiGLU
 from .activations import activation_kind
 
 
-def interleave_gate_up(tensor, rep):
-    """Convert canonical [up, gate] rows to [gate_0, up_0, gate_1, up_1, ...]."""
-    e, n, k = tensor.shape
-    up, gate = tensor.chunk(2, dim=1)
-    return (
-        torch.stack(
-            (
-                gate.reshape(e, n // (2 * rep), rep, k),
-                up.reshape(e, n // (2 * rep), rep, k),
-            ),
-            dim=2,
-        )
-        .reshape(e, n, k)
-        .contiguous()
-    )
+def interleave_gate_up(tensor, rep, *, gate_first=False):
+    """Pack the two projection halves into alternating gate/up groups of rep rows."""
+    groups = tensor.unflatten(1, (2, -1, rep)).transpose(1, 2)
+    if not gate_first:
+        up, gate = groups.unbind(2)
+        groups = torch.stack((gate, up), dim=2)
+    return groups.contiguous().view_as(tensor)
 
 
 def block_weights(weight):
@@ -56,6 +48,7 @@ def prepare_weights(
     w1_scale=None,
     w2_scale=None,
     expert_map=None,
+    gate_first=False,
 ):
     activation = SwiGLU() if activation is None else activation
     activation_kind(activation)
@@ -96,7 +89,7 @@ def prepare_weights(
                 raise ValueError(
                     "Prequantized weights require FP32 128x128 block scales"
                 )
-        w1_scale = interleave_gate_up(w1_scale.to(w1.device), 1)
+        w1_scale = interleave_gate_up(w1_scale.to(w1.device), 1, gate_first=gate_first)
         w2_scale = w2_scale.to(w2.device).contiguous()
     elif w1.dtype != torch.bfloat16 or w1_scale is not None or w2_scale is not None:
         raise ValueError("BF16 preparation requires BF16 weights without scales")
@@ -123,7 +116,11 @@ def prepare_weights(
             "expert_map": expert_map.to(w1.device).contiguous(),
             "expert_map_max": int(local_ids.max()) if local_ids.numel() else -1,
         }
-    w1 = interleave_gate_up(w1, 8) if activation == SwiGLU() else w1.contiguous()
+    w1 = (
+        interleave_gate_up(w1, 8, gate_first=gate_first)
+        if activation == SwiGLU()
+        else w1.contiguous()
+    )
     w2 = w2.contiguous()
     blocked = (
         not fp8

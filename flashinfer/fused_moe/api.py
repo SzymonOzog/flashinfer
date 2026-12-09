@@ -3816,6 +3816,8 @@ class ColonelsBf16Config:
     Prepare weights on the target device: SM103 uses K64-blocked storage for all
     activations; SM90 retains row-major storage. On SM103, narrow GEMV-only widths
     use the largest divisor of 64 that divides the width.
+    Gated weight preparation accepts [up, gate] by default or [gate, up] with
+    gate_first=True.
     """
 
     tactics: Tuple[ColonelsTactic, ...] = ()
@@ -3841,6 +3843,7 @@ class ColonelsBf16Config:
         activation=None,
         device=None,
         expert_map=None,
+        gate_first: bool = False,
     ):
         from .backends.colonels.prepare import prepare_weights
 
@@ -3853,12 +3856,16 @@ class ColonelsBf16Config:
             activation=activation,
             device=device,
             expert_map=expert_map,
+            gate_first=gate_first,
         )
 
 
 @dataclass(frozen=True)
 class ColonelsFp8BlockConfig(ColonelsBf16Config):
-    """Hopper E4M3 W8A8, K128 activation and 128x128 weight scales."""
+    """Hopper E4M3 W8A8, K128 activation and 128x128 weight scales.
+
+    gate_first specifies the source row order of both w1 and its block scales.
+    """
 
     @classmethod
     def supported(cls, arch: int) -> bool:
@@ -3877,6 +3884,7 @@ class ColonelsFp8BlockConfig(ColonelsBf16Config):
         w1_scale=None,
         w2_scale=None,
         expert_map=None,
+        gate_first: bool = False,
     ):
         from .backends.colonels.prepare import prepare_weights
 
@@ -3892,6 +3900,7 @@ class ColonelsFp8BlockConfig(ColonelsBf16Config):
             w1_scale=w1_scale,
             w2_scale=w2_scale,
             expert_map=expert_map,
+            gate_first=gate_first,
         )
 
     @staticmethod
@@ -5078,8 +5087,8 @@ class MoEActivationPack:
     )  # [num_experts] bfloat16 or float32 (independent of logits dtype)
     # Optional contiguous, 16-byte aligned [M, H] bfloat16 buffer on the
     # device of the activations, for the finalized output.
-    # Runners that write it in place (Prims-TS) write it here and return it;
-    # the others allocate their own. Callers use the returned tensor.
+    # Prims-TS and Colonels can return this buffer. Colonels allocates its
+    # own result if it shares storage with an input. Use the returned tensor.
     output: Optional[Tensor] = field(default=None, kw_only=True)
     # Whether the output rows of tokens without a local expert (no top-k id in
     # this rank's local expert range) are written as zeros. False is for

@@ -8,6 +8,7 @@ from ...api import ActivationConfig
 import torch
 
 from ....autotuner import DynamicTensorSpec, TuningConfig
+from ....utils import check_shape_dtype_device
 from ...api import (
     ClampedReLU2,
     ColonelsBf16Config,
@@ -59,7 +60,6 @@ class ColonelsRunner(MoERunner):
         self.automatic_tactics = not backend.tactics
         self.tactics = backend.tactics or self._get_tactics()
         self._accepted_shapes = {}
-        self._workspaces = {}
         self._valid = {}
         self._default_tactics = {}
 
@@ -128,8 +128,6 @@ class ColonelsRunner(MoERunner):
 
         self.runtime = runtime
         self._empty = torch.empty(0, device=self.device)
-        self._gemv_experts = torch.zeros(1, device=self.device, dtype=torch.int32)
-        self._gemv_count = torch.zeros(1, device=self.device, dtype=torch.int32)
 
     def _accepts_shape(self, act):
         num_tokens, hidden_size = act.hidden_states_q.shape
@@ -142,30 +140,6 @@ class ColonelsRunner(MoERunner):
 
     def _cache_key_extras(self):
         return super()._cache_key_extras() + (self.arch, tuple(self.tactics))
-
-    def _workspace(self, num_tokens, hidden_size):
-        # The sorter uses the current batch size, independently of buffer capacity.
-        capacity = self.config.execution.tune_max_num_tokens
-        key = (capacity, hidden_size)
-        if key not in self._workspaces:
-            # Profiling captures on a different stream from the warmup. Keeping a
-            # graph-pool allocation here would outlive the profiling graph.
-            with torch.cuda.device(self.device):
-                if torch.cuda.is_current_stream_capturing():
-                    raise RuntimeError(
-                        "Warm the Colonels workspace before CUDA graph capture"
-                    )
-            self._workspaces[key] = self.runtime.Workspace(
-                capacity,
-                hidden_size,
-                self.config.experts.intermediate_size,
-                self.total_experts,
-                self.top_k,
-                {t.block_m for t in self.tactics if t.variant != "bf16_gemv"},
-                self.device,
-                needs_scratch=False,
-            )
-        return self._workspaces[key]
 
     def _prepare_tuning_inputs(self, inputs, *, expert_map):
         m = inputs[1].shape[0]
@@ -187,7 +161,6 @@ class ColonelsRunner(MoERunner):
             inputs[3][:, routed_k:].fill_(1.0)
         if expert_map is not None:
             inputs[9].copy_(expert_map)
-        self._workspace(m, inputs[1].shape[1])
         return inputs
 
     def pack_inputs(self, act, weights):
@@ -255,7 +228,6 @@ class ColonelsRunner(MoERunner):
                     "Use local_expert_offset=0 with an explicit expert_map"
                 )
         scales = self._pack_scales(act, v)
-        self._workspace(m, h)
         bucket = map_to_hybrid_bucket(m, self.config.execution.tune_max_num_tokens)
         specs = [
             DynamicTensorSpec(
@@ -272,19 +244,28 @@ class ColonelsRunner(MoERunner):
             use_cuda_graph=True,
             inputs_pre_hook=partial(self._prepare_tuning_inputs, expert_map=expert_map),
         )
-        return _Inputs(
-            [
-                torch.empty((m, h), device=x.device, dtype=torch.bfloat16),
-                x,
-                act.topk_ids,
-                act.topk_weights.float(),
-                v["w1"],
-                v["w2"],
-                *scales,
-                expert_map if expert_map is not None else self._empty,
-            ],
-            tuning,
-        )
+        operands = [
+            x,
+            act.topk_ids,
+            act.topk_weights.float(),
+            v["w1"],
+            v["w2"],
+            *scales,
+            expert_map if expert_map is not None else self._empty,
+        ]
+        out = act.output
+        if out is not None:
+            check_shape_dtype_device(out, x.shape, torch.bfloat16, x.device, "output")
+            if not out.is_contiguous() or out.data_ptr() % 16:
+                raise ValueError(
+                    "Colonels output must be contiguous and 16-byte aligned"
+                )
+            # Clearing an aliased destination would overwrite live inputs.
+            if any(torch._C._overlaps(out, tensor) for tensor in operands):
+                out = None
+        if out is None:
+            out = x.new_empty((m, h), dtype=torch.bfloat16)
+        return _Inputs([out, *operands], tuning)
 
     def _routes(self, ids, weights, expert_map):
         offset = self.config.experts.local_expert_offset
@@ -327,13 +308,18 @@ class ColonelsRunner(MoERunner):
         if x.shape[0] == 0:
             out.zero_()
             return True
-        workspace = self._workspace(*x.shape)
         ids, weights = self._routes(ids, weights, expert_map)
-        routing = (
-            (ids, self._gemv_experts, self._gemv_count)
-            if tactic.variant == "bf16_gemv"
-            else workspace.sort(ids, weights, self.total_experts, tactic.block_m)
-        )
+        if tactic.variant == "bf16_gemv":
+            # GEMV reads only ids. The common launch signature also takes a scalar count.
+            routing = (ids, ids, ids[0, :1])
+        else:
+            routing = self.runtime.sort_routes(
+                ids,
+                weights,
+                self.total_experts,
+                tactic.block_m,
+                out_expanded_idx_to_permuted_idx=ids[:0],
+            )
         xs, s1, s2 = self._launch_scales(xs, s1, s2)
         scratch = None
         if "gmem" in tactic.variant:

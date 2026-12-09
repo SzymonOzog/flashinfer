@@ -98,22 +98,25 @@ class Workspace:
 
     def sort(self, ids, weights, num_experts, block_m):
         with torch.cuda.device(ids.device):
-            return self._sort_on_device(ids, weights, num_experts, block_m)
-
-    def _sort_on_device(self, ids, weights, num_experts, block_m):
-        buffers = self.routing[block_m]
-        result = moe_sort(
-            ids,
-            weights,
-            num_experts,
-            ids.shape[1],
-            tile_tokens_dim=block_m,
-            padding=ids.numel(),
-            **buffers,
-        )
+            sorted_ids, experts, padded = sort_routes(
+                ids, weights, num_experts, block_m, **self.routing[block_m]
+            )
         # Launch grids use the tensor length, not the backing allocation's capacity.
         tiles = get_max_num_tiles(ids.shape[0], ids.shape[1], num_experts, block_m)
-        return result[3][: tiles * block_m], result[0][:tiles], result[4]
+        return sorted_ids[: tiles * block_m], experts[:tiles], padded
+
+
+def sort_routes(ids, weights, num_experts, block_m, **buffers):
+    experts, _, _, sorted_ids, padded, _ = moe_sort(
+        ids,
+        weights,
+        num_experts,
+        ids.shape[1],
+        tile_tokens_dim=block_m,
+        padding=ids.numel(),
+        **buffers,
+    )
+    return sorted_ids, experts, padded
 
 
 def launch(
